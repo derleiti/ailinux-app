@@ -9,12 +9,18 @@ LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/ailinux-app"
 LOG_FILE="$LOG_DIR/source.log"
 mkdir -p "$LOG_DIR"
 
-if [[ -z "${AILINUX_APP_PYTHON:-}" ]]; then
+select_default_python() {
   if [[ -x "$ROOT/.venv/bin/python" ]]; then
     export AILINUX_APP_PYTHON="$ROOT/.venv/bin/python"
   else
     export AILINUX_APP_PYTHON="/usr/bin/python3"
   fi
+}
+
+auto_python=0
+if [[ -z "${AILINUX_APP_PYTHON:-}" ]]; then
+  auto_python=1
+  select_default_python
 else
   export AILINUX_APP_PYTHON
 fi
@@ -65,6 +71,9 @@ runtime_ready() {
 
 if ! runtime_ready; then
   "$ROOT/scripts/setup-source.sh"
+  if (( auto_python )); then
+    select_default_python
+  fi
 fi
 
 if [[ "${AILINUX_APP_LEGACY_AICODER:-0}" != "1" && -f "$LOOM/pyproject.toml" && -d "$LOOM/src/ailinux_suite" ]]; then

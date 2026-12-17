@@ -1,6 +1,10 @@
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,6 +99,81 @@ class UnifiedAppContractTests(unittest.TestCase):
         self.assertEqual(network["api"]["network"], "/v1/notify-network")
         self.assertEqual(network["sharing"]["workspace_transport"], "/v1/mcp/node/connect")
         self.assertTrue(network["sharing"]["handle_is_endpoint_address"])
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and Path("/usr/bin/python3").is_file(),
+                     "requires the Linux source launcher environment")
+class SourceLauncherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name)
+        self.write("run-source.sh", (ROOT / "run-source.sh").read_text())
+        self.write("loom/src/ailinux_suite/__init__.py", "")
+        self.write("upstream/aicoder/aicoder/__init__.py", "")
+        self.write("loom/pyproject.toml", "[project]\nname = 'fixture'\nversion = '0.0.0'\n")
+        for entry, name in [
+            ("loom/src/ailinux_suite/__main__.py", "loom"),
+            ("upstream/aicoder/aicoder/cli.py", "legacy"),
+        ]:
+            self.write(entry, "import os\n"
+                       f"print('{name}:' + os.environ.get('FIXTURE_PYTHON_MARKER', 'system'))\n")
+        self.write("scripts/setup-source.sh", """#!/bin/bash
+set -eu
+printf '%s\\n' "$AILINUX_APP_PYTHON" >> setup-interpreters
+mkdir -p .venv/bin upstream/helper/apps/desktop/node_modules/.bin
+cp fixture-venv-python .venv/bin/python
+printf '%s\\n' '#!/bin/sh' 'exit 0' > upstream/helper/apps/desktop/node_modules/.bin/electron
+chmod +x upstream/helper/apps/desktop/node_modules/.bin/electron
+""", executable=True)
+        for path, marker in [("fixture-venv-python", "venv"), ("explicit-python", "explicit")]:
+            self.write(path, f'''#!/bin/bash
+[[ "$1" != -c ]] || exit 0
+export FIXTURE_PYTHON_MARKER={marker}
+exec "$FIXTURE_HOST_PYTHON" "$@"
+''', executable=True)
+        self.env = {
+            "PATH": os.defpath,
+            "HOME": str(self.root),
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "AILINUX_LOOM_ROOT": str(self.root / "loom"),
+            "FIXTURE_HOST_PYTHON": sys.executable,
+        }
+
+    def write(self, name: str, content: str, *, executable: bool = False) -> None:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        if executable:
+            path.chmod(0o755)
+
+    def launch(self, **overrides: str) -> str:
+        result = subprocess.run(
+            ["bash", "run-source.sh"], cwd=self.root, env=self.env | overrides,
+            capture_output=True, text=True, timeout=10,
+        )
+        log_path = self.root / "state/ailinux-app/source.log"
+        log = log_path.read_text() if log_path.is_file() else ""
+        self.assertEqual(result.returncode, 0, result.stderr + log)
+        return log.splitlines()[-1]
+
+    def test_first_loom_launch_uses_new_venv(self) -> None:
+        self.assertEqual(self.launch(), "loom:venv")
+
+    def test_first_legacy_launch_uses_new_venv(self) -> None:
+        self.assertEqual(self.launch(AILINUX_APP_LEGACY_AICODER="1"), "legacy:venv")
+
+    def test_warm_launch_skips_setup(self) -> None:
+        self.launch()
+        self.assertEqual(self.launch(), "loom:venv")
+        self.assertEqual((self.root / "setup-interpreters").read_text().splitlines(),
+                         ["/usr/bin/python3"])
+
+    def test_first_launch_preserves_explicit_interpreter(self) -> None:
+        override = str(self.root / "explicit-python")
+        self.assertEqual(self.launch(AILINUX_APP_PYTHON=override), "loom:explicit")
+        self.assertEqual((self.root / "setup-interpreters").read_text().splitlines(),
+                         [override])
 
 
 if __name__ == "__main__":
